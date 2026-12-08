@@ -1,21 +1,30 @@
 
+import os
 import sys
 import hashlib
 import re
 from pathlib import Path
 
 import faiss
+from dotenv import load_dotenv
+
 
 # =====================================
-# PROJECT PATH
+# PROJECT CONFIGURATION
 # =====================================
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-APP_ROOT = PROJECT_ROOT / "production_app"
-USER_DATA_ROOT = APP_ROOT / "user_data"
+APP_ROOT = Path(__file__).resolve().parents[2]
 
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+load_dotenv(APP_ROOT.parent / ".env")
+
+USER_DATA_ROOT = Path(
+    os.getenv("USER_DATA_ROOT", str(APP_ROOT / "user_data"))
+)
+
+if str(APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(APP_ROOT))
+
+USER_DATA_ROOT.mkdir(parents=True, exist_ok=True)
 
 
 # =====================================
@@ -23,7 +32,7 @@ if str(PROJECT_ROOT) not in sys.path:
 # =====================================
 
 from src.vector_store import VectorStore
-from src.pdf_search import PDFSearch
+from src.pdf_search import PDFSearch, EMBEDDING_DIMENSION
 from src.document_loader import load_pdf
 from src.text_splitter import split_text
 
@@ -36,13 +45,39 @@ class RAGService:
 
     def __init__(self, user_id):
 
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", user_id):
+        if not isinstance(user_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,128}", user_id
+        ):
             raise ValueError("Invalid user ID.")
 
         self.user_id = user_id
 
-        # Each Firebase user gets separate storage
-        self.user_folder = USER_DATA_ROOT / user_id
+        self.storage_backend = os.getenv(
+            "STORAGE_BACKEND", "local"
+        ).strip().lower()
+
+        if self.storage_backend not in ("local", "supabase"):
+            raise ValueError("Invalid STORAGE_BACKEND setting.")
+
+        self.cloud_storage = None
+
+        if self.storage_backend == "supabase":
+
+            from app.services.cloud_storage import SupabaseStorage
+
+            self.cloud_storage = SupabaseStorage()
+
+            # Separate cache: never overwrite existing local user_data.
+            self.user_folder = (
+                USER_DATA_ROOT / "_supabase_cache" / user_id
+            )
+
+            self.remote_user_folder = user_id
+
+        else:
+
+            self.user_folder = USER_DATA_ROOT / user_id
+            self.remote_user_folder = None
 
         self.vector_folder = self.user_folder / "vector_store"
         self.upload_folder = self.user_folder / "uploads"
@@ -50,42 +85,32 @@ class RAGService:
         self.vector_folder.mkdir(parents=True, exist_ok=True)
         self.upload_folder.mkdir(parents=True, exist_ok=True)
 
-        # Initialize vector store
-        self.store = VectorStore(
-            folder=str(self.vector_folder)
-        )
-
+        self.store = VectorStore(folder=str(self.vector_folder))
         self.search_engine = PDFSearch()
 
         index_path = self.vector_folder / "faiss.index"
         data_path = self.vector_folder / "documents.pkl"
 
-        # Both files must exist together
-        if index_path.exists() != data_path.exists():
-            raise RuntimeError(
-                f"Incomplete vector store for user {user_id}."
+        if self.storage_backend == "supabase":
+            self._restore_cloud_vector_store(
+                index_path, data_path
             )
+
+        if index_path.exists() != data_path.exists():
+            raise RuntimeError("Incomplete vector store.")
 
         if index_path.exists():
 
-            # Load existing user database
             index, chunks, metadata = self.store.load()
 
             self.search_engine.index = index
             self.search_engine.chunks = chunks
-
             self.metadata = metadata
 
         else:
 
-            # Create a new empty database for this user
-            dimension = (
-                self.search_engine.model
-                .get_sentence_embedding_dimension()
-            )
-
             self.search_engine.index = faiss.IndexFlatIP(
-                dimension
+                EMBEDDING_DIMENSION
             )
 
             self.search_engine.chunks = []
@@ -97,9 +122,107 @@ class RAGService:
                 self.metadata
             )
 
+            self._upload_cloud_vector_store()
+
         print(
-            f"RAG service initialized for user: {user_id}"
+            f"RAG service initialized for user: {user_id} "
+            f"using {self.storage_backend} storage."
         )
+
+    # =====================================
+    # CLOUD PATHS
+    # =====================================
+
+    def _remote_vector_path(self, filename):
+
+        return (
+            f"{self.remote_user_folder}/vector_store/{filename}"
+        )
+
+    def _remote_pdf_path(self, file_hash, filename):
+
+        return (
+            f"{self.remote_user_folder}/uploads/"
+            f"{file_hash[:12]}_{filename}"
+        )
+
+    # =====================================
+    # RESTORE CLOUD VECTOR STORE
+    # =====================================
+
+    def _restore_cloud_vector_store(self, index_path, data_path):
+
+        folder = f"{self.remote_user_folder}/vector_store"
+
+        remote_files = self.cloud_storage.list_files(folder)
+
+        names = {
+            item.get("name")
+            for item in remote_files
+            if isinstance(item, dict)
+        }
+
+        has_index = "faiss.index" in names
+        has_metadata = "documents.pkl" in names
+
+        if has_index != has_metadata:
+            raise RuntimeError(
+                "Cloud vector store is incomplete. "
+                "Both index and metadata must exist."
+            )
+
+        if has_index:
+
+            self.cloud_storage.download_file(
+                self._remote_vector_path("faiss.index"),
+                index_path
+            )
+
+            self.cloud_storage.download_file(
+                self._remote_vector_path("documents.pkl"),
+                data_path
+            )
+
+        else:
+
+            # Start a fresh cloud account.
+            # Existing local user_data is kept separate.
+            index_path.unlink(missing_ok=True)
+            data_path.unlink(missing_ok=True)
+
+    # =====================================
+    # SAVE CLOUD VECTOR STORE
+    # =====================================
+
+    def _upload_cloud_vector_store(self):
+
+        if self.storage_backend != "supabase":
+            return
+
+        index_path = self.vector_folder / "faiss.index"
+        data_path = self.vector_folder / "documents.pkl"
+
+        self.cloud_storage.upload_file(
+            index_path,
+            self._remote_vector_path("faiss.index"),
+            "application/octet-stream"
+        )
+
+        self.cloud_storage.upload_file(
+            data_path,
+            self._remote_vector_path("documents.pkl"),
+            "application/octet-stream"
+        )
+
+    def _save_vector_store(self):
+
+        self.store.save(
+            self.search_engine.index,
+            self.search_engine.chunks,
+            self.metadata
+        )
+
+        self._upload_cloud_vector_store()
 
     # =====================================
     # UPLOAD PDF
@@ -107,11 +230,8 @@ class RAGService:
 
     def upload_pdf(self, filename, file_content):
 
-        file_hash = hashlib.sha256(
-            file_content
-        ).hexdigest()
+        file_hash = hashlib.sha256(file_content).hexdigest()
 
-        # Check duplicates within this user's documents
         for item in self.metadata:
 
             if item.get("file_hash") == file_hash:
@@ -122,7 +242,15 @@ class RAGService:
                     "already_exists": True
                 }
 
-        safe_filename = Path(filename).name
+        safe_filename = Path(
+            filename.replace("\\", "/")
+        ).name
+
+        safe_filename = re.sub(
+            r"[^A-Za-z0-9._ -]",
+            "_",
+            safe_filename
+        )
 
         if not safe_filename.lower().endswith(".pdf"):
             raise ValueError("Only PDF files are allowed.")
@@ -132,6 +260,15 @@ class RAGService:
         )
 
         file_path.write_bytes(file_content)
+
+        remote_pdf_uploaded = False
+
+        old_index = faiss.clone_index(
+            self.search_engine.index
+        )
+
+        old_chunks = list(self.search_engine.chunks)
+        old_metadata = list(self.metadata)
 
         try:
 
@@ -153,6 +290,18 @@ class RAGService:
                     "No text chunks could be created."
                 )
 
+            if self.storage_backend == "supabase":
+
+                self.cloud_storage.upload_file(
+                    file_path,
+                    self._remote_pdf_path(
+                        file_hash, safe_filename
+                    ),
+                    "application/pdf"
+                )
+
+                remote_pdf_uploaded = True
+
             self.search_engine.add_chunks(new_chunks)
 
             for number, chunk in enumerate(new_chunks):
@@ -163,11 +312,7 @@ class RAGService:
                     "file_hash": file_hash
                 })
 
-            self.store.save(
-                self.search_engine.index,
-                self.search_engine.chunks,
-                self.metadata
-            )
+            self._save_vector_store()
 
             return {
                 "message": "PDF uploaded and indexed successfully!",
@@ -177,6 +322,33 @@ class RAGService:
             }
 
         except Exception:
+
+            # Restore the previous in-memory state.
+            self.search_engine.index = old_index
+            self.search_engine.chunks = old_chunks
+            self.metadata = old_metadata
+
+            try:
+                self._save_vector_store()
+            except Exception as recovery_error:
+                print(
+                    "WARNING: Could not restore cloud vector store:",
+                    recovery_error
+                )
+
+            if remote_pdf_uploaded:
+
+                try:
+                    self.cloud_storage.delete_file(
+                        self._remote_pdf_path(
+                            file_hash, safe_filename
+                        )
+                    )
+                except Exception as cleanup_error:
+                    print(
+                        "WARNING: Could not remove uploaded PDF:",
+                        cleanup_error
+                    )
 
             if file_path.exists():
                 file_path.unlink()
@@ -192,6 +364,8 @@ class RAGService:
         remaining_chunks = []
         remaining_metadata = []
 
+        matching_document = None
+
         for chunk, item in zip(
             self.search_engine.chunks,
             self.metadata
@@ -202,46 +376,74 @@ class RAGService:
                 remaining_chunks.append(chunk)
                 remaining_metadata.append(item)
 
-        if len(remaining_metadata) == len(self.metadata):
+            else:
+                matching_document = item
+
+        if matching_document is None:
             raise ValueError("Document not found.")
 
-        if remaining_chunks:
-
-            self.search_engine.create_index(
-                remaining_chunks
-            )
-
-        else:
-
-            dimension = (
-                self.search_engine.model
-                .get_sentence_embedding_dimension()
-            )
-
-            self.search_engine.index = faiss.IndexFlatIP(
-                dimension
-            )
-
-            self.search_engine.chunks = []
-
-        self.metadata = remaining_metadata
-
-        self.store.save(
-            self.search_engine.index,
-            self.search_engine.chunks,
-            self.metadata
+        old_index = faiss.clone_index(
+            self.search_engine.index
         )
 
-        for file_path in self.upload_folder.glob(
-            f"{file_hash[:12]}_*"
-        ):
+        old_chunks = list(self.search_engine.chunks)
+        old_metadata = list(self.metadata)
 
-            if file_path.is_file():
-                file_path.unlink()
+        try:
 
-        return {
-            "message": "Document deleted successfully!"
-        }
+            if remaining_chunks:
+
+                self.search_engine.create_index(
+                    remaining_chunks
+                )
+
+            else:
+
+                self.search_engine.index = faiss.IndexFlatIP(
+                    EMBEDDING_DIMENSION
+                )
+
+                self.search_engine.chunks = []
+
+            self.metadata = remaining_metadata
+
+            self._save_vector_store()
+
+            if self.storage_backend == "supabase":
+
+                self.cloud_storage.delete_file(
+                    self._remote_pdf_path(
+                        file_hash,
+                        matching_document["filename"]
+                    )
+                )
+
+            for file_path in self.upload_folder.glob(
+                f"{file_hash[:12]}_*"
+            ):
+
+                if file_path.is_file():
+                    file_path.unlink()
+
+            return {
+                "message": "Document deleted successfully!"
+            }
+
+        except Exception:
+
+            self.search_engine.index = old_index
+            self.search_engine.chunks = old_chunks
+            self.metadata = old_metadata
+
+            try:
+                self._save_vector_store()
+            except Exception as recovery_error:
+                print(
+                    "WARNING: Could not restore cloud vector store:",
+                    recovery_error
+                )
+
+            raise
 
     # =====================================
     # ASK QUESTION
@@ -326,15 +528,10 @@ Chunk: {result['chunk_number']}
             source = self.metadata[chunk_index]
 
             formatted_results.append({
-
                 "filename": source["filename"],
-
                 "chunk_number": source["chunk_number"],
-
                 "similarity": result["score"],
-
                 "text": result["text"]
-
             })
 
         return formatted_results

@@ -1,100 +1,138 @@
 
-from sentence_transformers import SentenceTransformer
+import numpy as np
 import faiss
 
+from app.services.llm_service import client
+
+
+# =====================================
+# GEMINI EMBEDDING CONFIGURATION
+# =====================================
+
+EMBEDDING_MODEL = "gemini-embedding-001"
+EMBEDDING_DIMENSION = 768
+
+
+# =====================================
+# PDF SEARCH ENGINE
+# =====================================
 
 class PDFSearch:
 
     def __init__(self):
 
-        self.model = SentenceTransformer("all-MiniLM-L6-v2")
-
         self.index = None
         self.chunks = []
 
-    def create_index(self, chunks):
+    # =====================================
+    # GENERATE EMBEDDINGS
+    # =====================================
 
-        self.chunks = chunks
+    def generate_embeddings(self, texts, task_type):
 
-        embeddings = self.model.encode(
-            chunks,
-            normalize_embeddings=True
+        if not texts:
+            return np.empty(
+                (0, EMBEDDING_DIMENSION),
+                dtype="float32"
+            )
+
+        response = client.models.embed_content(
+            model=EMBEDDING_MODEL,
+            contents=texts,
+            config={
+                "task_type": task_type,
+                "output_dimensionality": EMBEDDING_DIMENSION
+            }
         )
 
-        embeddings = embeddings.astype("float32")
+        embeddings = np.array(
+            [item.values for item in response.embeddings],
+            dtype="float32"
+        )
 
-        dimension = embeddings.shape[1]
+        # Normalize vectors for cosine similarity
+        norms = np.linalg.norm(
+            embeddings,
+            axis=1,
+            keepdims=True
+        )
 
-        self.index = faiss.IndexFlatIP(dimension)
+        embeddings = embeddings / np.maximum(norms, 1e-12)
 
-        self.index.add(embeddings)
+        return embeddings.astype("float32")
+
+    # =====================================
+    # CREATE INDEX
+    # =====================================
+
+    def create_index(self, chunks):
+
+        embeddings = self.generate_embeddings(
+            chunks,
+            "RETRIEVAL_DOCUMENT"
+        )
+
+        self.chunks = list(chunks)
+
+        self.index = faiss.IndexFlatIP(
+            EMBEDDING_DIMENSION
+        )
+
+        if len(embeddings):
+            self.index.add(embeddings)
 
         print("FAISS index created!")
         print("Total vectors:", self.index.ntotal)
 
-
-
-    def save_index(self, file_path):
-
-        if self.index is None:
-            raise ValueError("No FAISS index available!")
-
-        faiss.write_index(self.index, file_path)
-
-        print("FAISS index saved successfully!")
-
-
-    def load_index(self, file_path):
-
-        self.index = faiss.read_index(file_path)
-
-        print("FAISS index loaded successfully!")
-        print("Total vectors:", self.index.ntotal)
-
+    # =====================================
+    # ADD NEW CHUNKS
+    # =====================================
 
     def add_chunks(self, new_chunks):
 
         if self.index is None:
-            raise ValueError("FAISS index has not been created!")
+            raise ValueError(
+                "FAISS index has not been created!"
+            )
 
         if not new_chunks:
-            print("No new chunks to add.")
             return
 
-        # Generate embeddings only for new chunks
-        embeddings = self.model.encode(
+        embeddings = self.generate_embeddings(
             new_chunks,
-            normalize_embeddings=True
+            "RETRIEVAL_DOCUMENT"
         )
 
-        embeddings = embeddings.astype("float32")
-
-        # Add new vectors to existing FAISS index
         self.index.add(embeddings)
-
-        # Update stored chunks
         self.chunks.extend(new_chunks)
 
         print("New chunks added successfully!")
         print("Total vectors:", self.index.ntotal)
 
-
+    # =====================================
+    # SEARCH
+    # =====================================
 
     def search(self, question, k=3, threshold=0.35):
 
         if self.index is None:
-            raise ValueError("FAISS index has not been created!")
+            raise ValueError(
+                "FAISS index has not been created!"
+            )
 
-        question_embedding = self.model.encode(
+        if not self.chunks:
+            return []
+
+        question_embedding = self.generate_embeddings(
             [question],
-            normalize_embeddings=True
+            "RETRIEVAL_QUERY"
         )
 
-        question_embedding = question_embedding.astype("float32")
+        search_k = min(k, self.index.ntotal)
 
         scores, indices = self.index.search(
             question_embedding,
-            k
+            search_k
         )
 
         results = []
@@ -115,7 +153,6 @@ class PDFSearch:
                 })
 
             else:
-
                 print("Chunk rejected")
 
         return results

@@ -1,5 +1,6 @@
 
 import os
+import json
 from pathlib import Path
 
 import firebase_admin
@@ -10,7 +11,7 @@ from fastapi import HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 
-# Load the existing .env from D:\RAG AGENT\.env
+# Load local environment variables
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 load_dotenv(PROJECT_ROOT / ".env")
 
@@ -18,23 +19,41 @@ load_dotenv(PROJECT_ROOT / ".env")
 # Initialize Firebase Admin only once
 if not firebase_admin._apps:
 
+    service_account_json = os.getenv(
+        "FIREBASE_SERVICE_ACCOUNT_JSON"
+    )
+
     service_account_path = os.getenv(
         "FIREBASE_SERVICE_ACCOUNT_PATH"
     )
 
-    if not service_account_path:
-        raise RuntimeError(
-            "FIREBASE_SERVICE_ACCOUNT_PATH is missing from .env"
+    if service_account_json:
+        try:
+            service_account_info = json.loads(
+                service_account_json
+            )
+            credential = credentials.Certificate(
+                service_account_info
+            )
+        except (ValueError, TypeError):
+            raise RuntimeError(
+                "Firebase service account JSON environment variable is invalid."
+            )
+
+    elif service_account_path:
+        if not Path(service_account_path).is_file():
+            raise RuntimeError(
+                "Firebase service account JSON file was not found."
+            )
+
+        credential = credentials.Certificate(
+            service_account_path
         )
 
-    if not Path(service_account_path).is_file():
+    else:
         raise RuntimeError(
-            "Firebase service account JSON file was not found."
+            "Firebase service account credentials are missing."
         )
-
-    credential = credentials.Certificate(
-        service_account_path
-    )
 
     firebase_admin.initialize_app(credential)
 
