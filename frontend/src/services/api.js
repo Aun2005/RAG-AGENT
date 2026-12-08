@@ -1,6 +1,5 @@
 import { auth } from "../firebase";
-
-const API_URL = "http://127.0.0.1:8000";
+const API_URL = "https://rag-agent-l74e.onrender.com";
 
 // =====================================
 // GET FIREBASE AUTH TOKEN
