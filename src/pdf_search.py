@@ -1,7 +1,7 @@
 
+import time
 import numpy as np
 import faiss
-
 from app.services.llm_service import client
 
 
@@ -34,28 +34,55 @@ class PDFSearch:
             return np.empty(
                 (0, EMBEDDING_DIMENSION),
                 dtype="float32"
-            )
+        )
 
-        response = client.models.embed_content(
-            model=EMBEDDING_MODEL,
-            contents=texts,
-            config={
-                "task_type": task_type,
-                "output_dimensionality": EMBEDDING_DIMENSION
+        batch_size = 10
+        all_embeddings = []
+
+        for start in range(0, len(texts), batch_size):
+
+            batch = texts[start:start + batch_size]
+
+            print(
+            f"Generating embeddings: "
+            f"{start + 1}-{start + len(batch)} "
+            f"of {len(texts)}"
+        )
+
+            response = client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=batch,
+                config={
+                    "task_type": task_type,
+                    "output_dimensionality": EMBEDDING_DIMENSION
             }
         )
 
-        embeddings = np.array(
-            [item.values for item in response.embeddings],
-            dtype="float32"
+            if (
+                response.embeddings is None
+                or len(response.embeddings) != len(batch)
+        ):
+                raise RuntimeError(
+                "Gemini returned an unexpected number of embeddings."
+            )
+            if start + batch_size < len(texts):
+                print("Waiting 40 seconds before next batch...")
+                time.sleep(40)
+            all_embeddings.extend(
+                [item.values for item in response.embeddings]
         )
 
-        # Normalize vectors for cosine similarity
+        embeddings = np.array(
+            all_embeddings,
+            dtype="float32"
+    )
+
+    # Normalize vectors for cosine similarity
         norms = np.linalg.norm(
             embeddings,
             axis=1,
             keepdims=True
-        )
+    )
 
         embeddings = embeddings / np.maximum(norms, 1e-12)
 
