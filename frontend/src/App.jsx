@@ -21,7 +21,7 @@ import "./App.css";
      POST /upload  (FormData "file")
    If the backend is unreachable the UI runs in demo mode.
    ============================================================ */
-const API_URL = import.meta.env?.VITE_API_URL || "http://localhost:8000";
+const API_URL = "https://rag-agent-l74e.onrender.com";
 const BRAND = { name: "NEXUS AI", tagline: "Knowledge Assistant" };
 
 /* ---------------- Icons (inline SVG, no dependencies) ---------------- */
